@@ -1,0 +1,15 @@
+[package]
+name = "wallbg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+gtk4.workspace = true
+gtk4-layer-shell.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wallpal-core = { path = "../wallpal-core" }
+

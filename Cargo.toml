@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wallpal-core",
+    "crates/wallpal",
+    "crates/wallpicker",
+    "crates/wallbg",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = true }
+rayon = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+gtk4 = { version = "0.9", features = ["v4_12"] }
+gtk4-layer-shell = "0.5"
+
