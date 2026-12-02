@@ -1,4 +1,4 @@
-use crate::config::{Config, WallpaperState, cache_dir};
+use crate::config::{Config, WallpaperState, cache_dir, lockscreen_image_path};
 use crate::palette_extract::{apply_bw_filter, is_image_path, is_valid_image_header, is_video_path, open_image_smart};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -136,44 +136,98 @@ pub fn ensure_thumbnail(item: &MediaItem) -> Result<PathBuf> {
                 .with_context(|| format!("Failed to save thumbnail {}", thumb.display()))?;
         }
         MediaKind::Video => {
-            let status = Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-ss", "1.0", "-i"])
-                .arg(&item.path)
-                .args([
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=960:-2:flags=bilinear",
-                    "-q:v",
-                    "3",
-                ])
-                .arg(&thumb)
-                .status();
-
-            let ok = status.map(|s| s.success()).unwrap_or(false) && thumb.exists();
+            let vf = "scale=960:-2:flags=bilinear";
+            let ok = extract_video_frame_jpeg(&item.path, &thumb, "1.0", vf, "3")?
+                || extract_video_frame_jpeg(&item.path, &thumb, "0.0", vf, "3")?;
             if !ok {
-                let status2 = Command::new("ffmpeg")
-                    .args(["-v", "error", "-y", "-ss", "0.0", "-i"])
-                    .arg(&item.path)
-                    .args([
-                        "-frames:v",
-                        "1",
-                        "-vf",
-                        "scale=960:-2:flags=bilinear",
-                        "-q:v",
-                        "3",
-                    ])
-                    .arg(&thumb)
-                    .status()
-                    .context("Failed to run ffmpeg for video thumbnail")?;
-                if !status2.success() || !thumb.exists() {
-                    bail!("ffmpeg could not generate thumbnail for {}", item.path.display());
-                }
+                bail!("ffmpeg could not generate thumbnail for {}", item.path.display());
             }
         }
     }
 
     Ok(thumb)
+}
+
+fn extract_video_frame_jpeg(
+    src: &Path,
+    dest: &Path,
+    seek_secs: &str,
+    vf: &str,
+    quality: &str,
+) -> Result<bool> {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            seek_secs,
+            "-threads",
+            "2",
+            "-i",
+        ])
+        .arg(src)
+        .args([
+            "-an",
+            "-sn",
+            "-dn",
+            "-frames:v",
+            "1",
+            "-vf",
+            vf,
+            "-q:v",
+            quality,
+        ])
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("Failed to run ffmpeg for video frame extraction")?;
+    Ok(status.success() && dest.exists())
+}
+
+/// Generate a static JPEG for the lock screen (`~/.cache/wallpicker/lockscreen.jpg`)
+/// from either the wallpaper image or a representative frame of the wallpaper video,
+/// with the Rec.709 B&W filter applied when `bw` is true.
+pub fn update_lockscreen_image(path: &Path, bw: bool) -> Result<PathBuf> {
+    let dir = cache_dir();
+    fs::create_dir_all(&dir)?;
+    let dest = lockscreen_image_path();
+    let tmp = dir.join("lockscreen.tmp.jpg");
+
+    if is_video_path(path) {
+        let vf = "scale='min(3840,iw)':-2";
+        let extracted = extract_video_frame_jpeg(path, &tmp, "1.5", vf, "2").unwrap_or(false)
+            || extract_video_frame_jpeg(path, &tmp, "0.0", vf, "2").unwrap_or(false);
+        if !extracted {
+            bail!("Failed to extract lockscreen frame from video {}", path.display());
+        }
+
+        if bw {
+            let img = open_image_smart(&tmp)?;
+            let gray = apply_bw_filter(&img);
+            gray.to_rgb8()
+                .save_with_format(&tmp, image::ImageFormat::Jpeg)
+                .with_context(|| format!("Failed to save B&W lockscreen {}", tmp.display()))?;
+        }
+    } else {
+        let mut img = open_image_smart(path)?;
+        if img.width() > 3840 || img.height() > 2160 {
+            img = img.resize(3840, 2160, image::imageops::FilterType::Triangle);
+        }
+        if bw {
+            img = apply_bw_filter(&img);
+        }
+        img.to_rgb8()
+            .save_with_format(&tmp, image::ImageFormat::Jpeg)
+            .with_context(|| format!("Failed to save lockscreen {}", tmp.display()))?;
+    }
+
+    fs::rename(&tmp, &dest)
+        .with_context(|| format!("Failed to move {} to {}", tmp.display(), dest.display()))?;
+    Ok(dest)
 }
 
 /// Apply a photo or video as the Hyprland wallpaper, with optional B&W filter.
@@ -188,6 +242,8 @@ pub fn apply_wallpaper(item: &MediaItem, bw: bool, config: &Config) -> Result<()
         let _ = state.save();
         return Ok(());
     }
+
+    let _ = update_lockscreen_image(&item.path, bw);
 
     match item.kind {
         MediaKind::Image => apply_image_wallpaper(&item.path, bw, config)?,
@@ -223,8 +279,14 @@ fn try_apply_via_wallbg(path: &Path, bw: bool, config: &Config) -> Result<bool> 
     };
 
     // Ensure legacy wallpaper daemons don't sit on top of wallbg's background layer
-    stop_mpvpaper();
-    let _ = Command::new("pkill").args(["-x", "awww-daemon"]).status();
+    let wallbg_sock = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("wallbg.sock");
+    if std::os::unix::net::UnixStream::connect(&wallbg_sock).is_err() {
+        stop_mpvpaper();
+        let _ = Command::new("pkill").args(["-x", "awww-daemon"]).status();
+    }
 
     let monitor = if config.monitor.is_empty() {
         "ALL"

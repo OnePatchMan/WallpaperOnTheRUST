@@ -100,6 +100,10 @@ pub fn state_path() -> PathBuf {
     config_dir().join("state.json")
 }
 
+pub fn lockscreen_image_path() -> PathBuf {
+    cache_dir().join("lockscreen.jpg")
+}
+
 pub fn palette_json_path() -> PathBuf {
     config_dir().join("palette.json")
 }

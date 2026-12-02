@@ -25,6 +25,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use wallpal_core::config::WallpaperState;
+use wallpal_core::media::update_lockscreen_image;
 use wallpal_core::palette_extract::{apply_bw_filter, is_video_path, open_image_smart};
 
 #[derive(Debug, Parser)]
@@ -405,6 +406,11 @@ fn build_daemon(app: &Application) {
         let tx = img_tx.clone();
         let pipe_img = Arc::clone(&event_pipe);
         Rc::new(move |path: PathBuf, bw: bool, monitor: String| {
+            let lock_path = path.clone();
+            thread::spawn(move || {
+                let _ = update_lockscreen_image(&lock_path, bw);
+            });
+
             let is_vid = is_video_path(&path);
             if is_vid {
                 for s in surfs.borrow().iter() {

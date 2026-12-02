@@ -1,6 +1,8 @@
+use crate::gl_renderer::WakePipe;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use wallpal_core::config::runtime_socket_path;
@@ -26,7 +28,8 @@ pub fn try_toggle_existing() -> bool {
 }
 
 /// Start listening on the IPC socket for `"toggle"` / `"close"` commands.
-pub fn start_ipc_listener() -> Receiver<String> {
+/// Wakes the GTK main loop immediately via `wake_pipe` on every message.
+pub fn start_ipc_listener(wake_pipe: Arc<WakePipe>) -> Receiver<String> {
     let (tx, rx) = mpsc::channel();
     let sock = runtime_socket_path();
     let _ = fs::remove_file(&sock);
@@ -42,8 +45,8 @@ pub fn start_ipc_listener() -> Receiver<String> {
             let mut buf = String::new();
             if stream.read_to_string(&mut buf).is_ok() {
                 let cmd = buf.trim().to_string();
-                if !cmd.is_empty() {
-                    let _ = tx.send(cmd);
+                if !cmd.is_empty() && tx.send(cmd).is_ok() {
+                    wake_pipe.notify();
                 }
             }
         }
@@ -55,4 +58,3 @@ pub fn start_ipc_listener() -> Receiver<String> {
 pub fn cleanup_ipc_socket() {
     let _ = fs::remove_file(runtime_socket_path());
 }
-

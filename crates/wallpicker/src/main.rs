@@ -1,9 +1,11 @@
 mod carousel;
+mod gl_renderer;
 mod ipc;
 mod settings;
 mod theme;
 
 use crate::carousel::CarouselState;
+use crate::gl_renderer::{GlCarouselRenderer, WakePipe, attach_wake_pipe_watcher};
 use crate::settings::SettingsOverlay;
 use crate::theme::ThemeColors;
 use clap::Parser;
@@ -13,20 +15,20 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DrawingArea,
-    EventControllerKey, EventControllerScroll, EventControllerScrollFlags, GestureClick, Label,
-    Orientation, Overlay, Switch,
+    EventControllerKey, EventControllerScroll, EventControllerScrollFlags, GLArea, GestureClick,
+    Label, Orientation, Overlay, Switch,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use wallpal_core::config::{Config, WallpaperState};
-use wallpal_core::media::{MediaItem, MediaKind, apply_wallpaper, ensure_thumbnail, scan_folders};
+use wallpal_core::media::{MediaKind, apply_wallpaper, ensure_thumbnail, scan_folders};
 use wallpal_core::palette_apply::{apply_palette, load_active_palette};
 use wallpal_core::palette_extract::{EightColorPalette, Rgb, extract_palette_from_path};
 
@@ -51,6 +53,13 @@ struct ApplyResultMsg {
 }
 
 fn main() {
+    // Keep GSK on OpenGL so GLArea + libmpv stay zero-copy on Wayland.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        unsafe {
+            std::env::set_var("GSK_RENDERER", "gl");
+        }
+    }
+
     let cli = Cli::parse();
 
     if cli.action == "toggle" || cli.action == "close" {
@@ -92,12 +101,16 @@ fn build_ui(app: &Application) {
         .unwrap_or(0);
     let initial_bw = state.bw || config.borrow().bw_default;
 
+    let mpv_wake_pipe = Arc::new(WakePipe::new().expect("Failed to create mpv wake pipe"));
+    let ui_wake_pipe = Arc::new(WakePipe::new().expect("Failed to create ui wake pipe"));
+
     let carousel = Rc::new(RefCell::new(CarouselState::new(
         items,
         initial_idx,
         initial_bw,
         config.borrow().live_video_preview,
         theme,
+        Some(Arc::clone(&ui_wake_pipe)),
     )));
 
     let window = ApplicationWindow::builder()
@@ -126,19 +139,48 @@ fn build_ui(app: &Application) {
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
 
-    // Base canvas: slanted parallelogram carousel
-    let drawing_area = DrawingArea::new();
-    drawing_area.set_hexpand(true);
-    drawing_area.set_vexpand(true);
+    // Base canvas: hardware OpenGL slanted parallelogram carousel + zero-copy libmpv video preview
+    let gl_renderer = Rc::new(RefCell::new(GlCarouselRenderer::new(mpv_wake_pipe.write_fd)));
+
+    let gl_area = GLArea::new();
+    gl_area.set_hexpand(true);
+    gl_area.set_vexpand(true);
+    gl_area.set_auto_render(false);
     {
+        let rend = Rc::clone(&gl_renderer);
         let car = Rc::clone(&carousel);
-        drawing_area.set_draw_func(move |_area, cr, w, h| {
-            car.borrow_mut().draw(cr, w as f64, h as f64);
+        gl_area.connect_realize(move |area| {
+            area.make_current();
+            if let Some(err) = area.error() {
+                eprintln!("GLArea error: {err}");
+                return;
+            }
+            let uses_es = area.context().map(|c| c.uses_es()).unwrap_or(false);
+            rend.borrow_mut().realize(uses_es, &car.borrow().theme);
         });
     }
-    overlay.set_child(Some(&drawing_area));
+    {
+        let rend = Rc::clone(&gl_renderer);
+        gl_area.connect_unrealize(move |area| {
+            area.make_current();
+            rend.borrow_mut().unrealize();
+        });
+    }
+    {
+        let rend = Rc::clone(&gl_renderer);
+        let car = Rc::clone(&carousel);
+        gl_area.connect_render(move |area, _ctx| {
+            let scale = area.scale_factor().max(1);
+            let w = area.width() as f64;
+            let h = area.height() as f64;
+            rend.borrow_mut().render(&mut car.borrow_mut(), w, h, scale);
+            glib::Propagation::Stop
+        });
+    }
+    attach_wake_pipe_watcher(&gl_area, &mpv_wake_pipe, &gl_renderer);
+    overlay.set_child(Some(&gl_area));
 
-    // Top Floating Pill (matches "Use Wallpaper Filters" pill in screenshot)
+    // Top Floating Pill
     let top_pill = GtkBox::new(Orientation::Horizontal, 12);
     top_pill.add_css_class("top-pill");
     top_pill.set_halign(Align::Center);
@@ -165,9 +207,7 @@ fn build_ui(app: &Application) {
     bottom_dock.set_valign(Align::End);
     bottom_dock.set_margin_bottom(175);
 
-    // Filter preview card 1: Normal
     let (normal_btn, normal_preview) = make_filter_card("Оригинал");
-    // Filter preview card 2: B&W
     let (bw_btn, bw_preview) = make_filter_card("ЧБ (Noir)");
     if initial_bw {
         bw_btn.add_css_class("selected");
@@ -175,18 +215,30 @@ fn build_ui(app: &Application) {
         normal_btn.add_css_class("selected");
     }
 
-    // 8-color live preview dots (shows exact 8 colors extracted for current selection + filter)
+    // 8-color live preview dots drawn in a single reusable DrawingArea (zero CSS/widget churn)
     let preview_palette_box = GtkBox::new(Orientation::Vertical, 4);
     preview_palette_box.set_valign(Align::Center);
     let preview_pal_title = Label::new(Some("Палитра (8 цв.)"));
     preview_pal_title.add_css_class("muted-label");
     preview_pal_title.set_halign(Align::Start);
 
-    let preview_dots_row = GtkBox::new(Orientation::Horizontal, 5);
+    let dots_palette = Rc::new(RefCell::new(active_palette.borrow().clone()));
+    let preview_dots_area = DrawingArea::new();
+    preview_dots_area.set_content_width(179);
+    preview_dots_area.set_content_height(20);
+    {
+        let dots_pal = Rc::clone(&dots_palette);
+        let act_pal = Rc::clone(&active_palette);
+        preview_dots_area.set_draw_func(move |_da, cr, _w, _h| {
+            let pal = dots_pal.borrow();
+            let border = act_pal.borrow().border_rgb();
+            draw_palette_dots(cr, &pal, border);
+        });
+    }
     preview_palette_box.append(&preview_pal_title);
-    preview_palette_box.append(&preview_dots_row);
+    preview_palette_box.append(&preview_dots_area);
 
-    // Apply & Back buttons stacked vertically just like screenshot
+    // Apply & Back buttons
     let btns_col = GtkBox::new(Orientation::Vertical, 6);
     btns_col.set_valign(Align::Center);
     let apply_btn = Button::with_label("Применить");
@@ -212,6 +264,9 @@ fn build_ui(app: &Application) {
 
     let info_label = Label::new(Some(""));
     info_label.add_css_class("pill-label");
+    info_label.set_single_line_mode(true);
+    info_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    info_label.set_max_width_chars(46);
     let status_label = Label::new(Some(""));
     status_label.add_css_class("muted-label");
     info_bar.append(&info_label);
@@ -238,69 +293,202 @@ fn build_ui(app: &Application) {
     right_bar.append(&settings_btn);
     overlay.add_overlay(&right_bar);
 
+    // Reposition top pill & bottom dock ONLY when GLArea actually resizes (zero per-frame overhead)
+    {
+        let top_p = top_pill.clone();
+        let bot_d = bottom_dock.clone();
+        let last_alloc_h = Rc::new(Cell::new(0i32));
+        gl_area.connect_resize(move |ga, _w, _h| {
+            let alloc_h = ga.height();
+            if alloc_h > 100 && last_alloc_h.get() != alloc_h {
+                last_alloc_h.set(alloc_h);
+                let h = alloc_h as f64;
+                let card_h = (h * 0.66).clamp(260.0, 680.0);
+                let top_y = (h - card_h) * 0.45;
+                let bottom_y = top_y + card_h;
+                top_p.set_margin_top((top_y - 52.0).max(12.0) as i32);
+                bot_d.set_margin_bottom((h - bottom_y - 26.0).max(58.0) as i32);
+            }
+        });
+    }
+
+    // On-demand spring animation tick callback (runs ONLY while moving, 0% CPU when idle!)
+    let tick_active = Rc::new(Cell::new(false));
+    let last_frame_us = Rc::new(Cell::new(None::<i64>));
+    let start_spring_animation = {
+        let car = Rc::clone(&carousel);
+        let ga = gl_area.clone();
+        let active_rc = Rc::clone(&tick_active);
+        let last_us_rc = Rc::clone(&last_frame_us);
+        Rc::new(move || {
+            if active_rc.get() || !car.borrow().is_spring_animating() {
+                return;
+            }
+            active_rc.set(true);
+            last_us_rc.set(None);
+            let car_c = Rc::clone(&car);
+            let active_c = Rc::clone(&active_rc);
+            let last_us_c = Rc::clone(&last_us_rc);
+            ga.add_tick_callback(move |area, clock| {
+                let frame_us = clock.frame_time();
+                if let Some(prev) = last_us_c.get() {
+                    if frame_us - prev < 8_000 {
+                        // Cap redraws to ~120fps on 200-240Hz monitors to halve compositing CPU
+                        return glib::ControlFlow::Continue;
+                    }
+                }
+                let dt = last_us_c
+                    .get()
+                    .map(|p| ((frame_us - p) as f64 / 1_000_000.0).clamp(0.001, 0.05))
+                    .unwrap_or(0.008);
+                last_us_c.set(Some(frame_us));
+
+                let (moved, still_animating) = {
+                    let mut g = car_c.borrow_mut();
+                    let moved = g.tick_spring(dt);
+                    let anim = g.is_spring_animating();
+                    (moved, anim)
+                };
+                if moved {
+                    area.queue_render();
+                }
+                if still_animating {
+                    glib::ControlFlow::Continue
+                } else {
+                    active_c.set(false);
+                    glib::ControlFlow::Break
+                }
+            });
+        })
+    };
+
+    // One-shot video start timer (zero idle wakeups)
+    let video_seq = Rc::new(Cell::new(0u64));
+    let schedule_video_check: Rc<dyn Fn()> = {
+        let car = Rc::clone(&carousel);
+        let ga = gl_area.clone();
+        let v_seq = Rc::clone(&video_seq);
+        let self_holder: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let self_holder_c = Rc::clone(&self_holder);
+        let cb: Rc<dyn Fn()> = Rc::new(move || {
+            if !car.borrow().has_pending_video() {
+                return;
+            }
+            let seq = v_seq.get().wrapping_add(1);
+            v_seq.set(seq);
+
+            let car_c = Rc::clone(&car);
+            let ga_c = ga.clone();
+            let v_seq_c = Rc::clone(&v_seq);
+            let sh = Rc::clone(&self_holder_c);
+            glib::timeout_add_local_once(Duration::from_millis(265), move || {
+                if v_seq_c.get() != seq {
+                    return;
+                }
+                let res = car_c.borrow_mut().try_start_pending_video();
+                match res {
+                    Some(true) => {
+                        ga_c.queue_render();
+                    }
+                    Some(false) => {}
+                    None => {
+                        let next_fn = sh.borrow().as_ref().map(Rc::clone);
+                        if let Some(f) = next_fn {
+                            f();
+                        }
+                    }
+                }
+            });
+        });
+        *self_holder.borrow_mut() = Some(Rc::clone(&cb));
+        cb
+    };
+
     // Channels for background preview palette extraction & wallpaper application
     let (pal_tx, pal_rx) = mpsc::channel::<PreviewPaletteMsg>();
     let (apply_tx, apply_rx) = mpsc::channel::<ApplyResultMsg>();
-    let preview_seq = Rc::new(RefCell::new(0u64));
+    let preview_seq = Rc::new(Cell::new(0u64));
     let preview_palette = Rc::new(RefCell::new(active_palette.borrow().clone()));
     let preview_cache: Rc<RefCell<HashMap<(PathBuf, bool), EightColorPalette>>> =
         Rc::new(RefCell::new(HashMap::new()));
-    let pending_palette_job: Rc<RefCell<Option<(Instant, u64, MediaItem, bool)>>> =
-        Rc::new(RefCell::new(None));
 
     let update_preview_dots = {
-        let row = preview_dots_row.clone();
-        let pal_state = Rc::clone(&active_palette);
+        let dots_pal = Rc::clone(&dots_palette);
+        let dots_da = preview_dots_area.clone();
         Rc::new(move |pal: &EightColorPalette| {
-            while let Some(c) = row.first_child() {
-                row.remove(&c);
-            }
-            let border_hex = pal_state.borrow().border.clone();
-            for hex in &pal.colors {
-                let dot = GtkBox::new(Orientation::Horizontal, 0);
-                dot.set_size_request(18, 18);
-                dot.set_tooltip_text(Some(hex));
-                let prov = CssProvider::new();
-                prov.load_from_string(&format!(
-                    "box {{ background-color: {hex}; border-radius: 5px; border: 1px solid {border_hex}; }}"
-                ));
-                #[allow(deprecated)]
-                dot.style_context().add_provider(&prov, gtk4::STYLE_PROVIDER_PRIORITY_USER);
-                row.append(&dot);
-            }
+            *dots_pal.borrow_mut() = pal.clone();
+            dots_da.queue_draw();
         })
     };
-    update_preview_dots(&active_palette.borrow());
 
-    let schedule_preview_palette = {
+    let schedule_preview_palette: Rc<dyn Fn()> = {
         let car = Rc::clone(&carousel);
         let seq_rc = Rc::clone(&preview_seq);
         let cache_rc = Rc::clone(&preview_cache);
-        let pending_rc = Rc::clone(&pending_palette_job);
         let prev_pal_rc = Rc::clone(&preview_palette);
         let update_dots = Rc::clone(&update_preview_dots);
-        Rc::new(move || {
+        let pal_tx_c = pal_tx.clone();
+        let wake_c = Arc::clone(&ui_wake_pipe);
+
+        let self_holder: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let sh_c = Rc::clone(&self_holder);
+        let cb: Rc<dyn Fn()> = Rc::new(move || {
             let (item_opt, bw) = {
                 let g = car.borrow();
                 (g.current_item().cloned(), g.bw)
             };
             let Some(item) = item_opt else { return };
-            let seq = {
-                let mut s = seq_rc.borrow_mut();
-                *s += 1;
-                *s
-            };
+            let seq = seq_rc.get().wrapping_add(1);
+            seq_rc.set(seq);
+
             if let Some(cached) = cache_rc.borrow().get(&(item.path.clone(), bw)).cloned() {
                 *prev_pal_rc.borrow_mut() = cached.clone();
                 update_dots(&cached);
-                *pending_rc.borrow_mut() = None;
                 return;
             }
-            // Debounce by 160ms so rapid scrolling never spawns CPU/ffmpeg spikes
-            *pending_rc.borrow_mut() =
-                Some((Instant::now() + Duration::from_millis(160), seq, item, bw));
-        })
+
+            let car_c = Rc::clone(&car);
+            let seq_c = Rc::clone(&seq_rc);
+            let tx_c = pal_tx_c.clone();
+            let wake_t = Arc::clone(&wake_c);
+            let sh = Rc::clone(&sh_c);
+
+            glib::timeout_add_local_once(Duration::from_millis(200), move || {
+                if seq_c.get() != seq {
+                    return;
+                }
+                let animating = car_c.borrow().is_spring_animating();
+                if animating {
+                    let next_fn = sh.borrow().as_ref().map(Rc::clone);
+                    if let Some(f) = next_fn {
+                        f();
+                    }
+                    return;
+                }
+                thread::spawn(move || {
+                    let sample_path = ensure_thumbnail(&item).unwrap_or_else(|_| item.path.clone());
+                    if let Ok(mut pal) = extract_palette_from_path(&sample_path, bw) {
+                        pal.wallpaper = item.path.to_string_lossy().to_string();
+                        if tx_c
+                            .send(PreviewPaletteMsg {
+                                seq,
+                                key: (item.path, bw),
+                                palette: pal,
+                            })
+                            .is_ok()
+                        {
+                            wake_t.notify();
+                        }
+                    }
+                });
+            });
+        });
+        *self_holder.borrow_mut() = Some(Rc::clone(&cb));
+        cb
     };
+
+    let last_ui_bw: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(Some(initial_bw)));
+    let last_info_key: Rc<Cell<Option<(usize, usize)>>> = Rc::new(Cell::new(None));
 
     let refresh_info_and_filter_cards = {
         let car = Rc::clone(&carousel);
@@ -310,37 +498,57 @@ fn build_ui(app: &Application) {
         let normal_b = normal_btn.clone();
         let bw_b = bw_btn.clone();
         let bw_sw = bw_switch.clone();
-        let sched = Rc::clone(&schedule_preview_palette);
-        Rc::new(move || {
-            let (text, bw) = {
-                let g = car.borrow();
-                let txt = if let Some(item) = g.current_item() {
-                    let kind = match item.kind {
-                        MediaKind::Image => "ФОТО",
-                        MediaKind::Video => "ВИДЕО",
-                    };
-                    format!("{}  ·  {}  ·  {} / {}", item.name, kind, g.selected + 1, g.items.len())
-                } else {
-                    "Нет обоев".to_string()
-                };
-                (txt, g.bw)
-            };
-            info_lbl.set_text(&text);
+        let last_bw_rc = Rc::clone(&last_ui_bw);
+        let last_info_rc = Rc::clone(&last_info_key);
+        let sched_pal = Rc::clone(&schedule_preview_palette);
+        let sched_vid = Rc::clone(&schedule_video_check);
+        let start_anim = Rc::clone(&start_spring_animation);
 
-            if bw {
-                bw_b.add_css_class("selected");
-                normal_b.remove_css_class("selected");
-            } else {
-                normal_b.add_css_class("selected");
-                bw_b.remove_css_class("selected");
+        Rc::new(move || {
+            let (sel, len, text_opt, bw) = {
+                let g = car.borrow();
+                let key = (g.selected, g.items.len());
+                let need_text = last_info_rc.get() != Some(key);
+                let txt = if need_text {
+                    Some(if let Some(item) = g.current_item() {
+                        let kind = match item.kind {
+                            MediaKind::Image => "ФОТО",
+                            MediaKind::Video => "ВИДЕО",
+                        };
+                        format!("{}  ·  {}  ·  {} / {}", item.name, kind, g.selected + 1, g.items.len())
+                    } else {
+                        "Нет обоев".to_string()
+                    })
+                } else {
+                    None
+                };
+                (g.selected, g.items.len(), txt, g.bw)
+            };
+
+            if let Some(text) = text_opt {
+                last_info_rc.set(Some((sel, len)));
+                info_lbl.set_text(&text);
             }
-            if bw_sw.is_active() != bw {
-                bw_sw.set_active(bw);
+
+            if last_bw_rc.get() != Some(bw) {
+                last_bw_rc.set(Some(bw));
+                if bw {
+                    bw_b.add_css_class("selected");
+                    normal_b.remove_css_class("selected");
+                } else {
+                    normal_b.add_css_class("selected");
+                    bw_b.remove_css_class("selected");
+                }
+                if bw_sw.is_active() != bw {
+                    bw_sw.set_active(bw);
+                }
             }
 
             normal_p.queue_draw();
             bw_p.queue_draw();
-            sched();
+            start_anim();
+            sched_vid();
+            sched_pal();
         })
     };
 
@@ -364,9 +572,11 @@ fn build_ui(app: &Application) {
         let car = Rc::clone(&carousel);
         let cfg_rc = Rc::clone(&config);
         let refresh = Rc::clone(&refresh_info_and_filter_cards);
-        let da = drawing_area.clone();
+        let ga = gl_area.clone();
+        let rend = Rc::clone(&gl_renderer);
         let status_lbl = status_label.clone();
         let settings_holder = Rc::clone(&settings_overlay_rc);
+        let last_info_rc = Rc::clone(&last_info_key);
 
         let settings = SettingsOverlay::new(
             window.upcast_ref(),
@@ -381,23 +591,28 @@ fn build_ui(app: &Application) {
                 let new_items = scan_folders(&new_cfg);
                 let live_vid = new_cfg.live_video_preview;
                 *cfg_rc.borrow_mut() = new_cfg;
+                last_info_rc.set(None);
                 {
                     let mut g = car.borrow_mut();
                     g.set_live_video_preview(live_vid);
                     g.set_items(new_items, 0);
                 }
+                rend.borrow_mut().stop_video();
+                rend.borrow().set_video_paused(false);
                 if let Some(s) = settings_holder.borrow().as_ref() {
                     s.hide();
                 }
                 refresh();
-                da.queue_draw();
+                ga.queue_render();
             },
             {
                 let settings_holder2 = Rc::clone(&settings_overlay_rc);
+                let rend2 = Rc::clone(&gl_renderer);
                 move || {
                     if let Some(s) = settings_holder2.borrow().as_ref() {
                         s.hide();
                     }
+                    rend2.borrow().set_video_paused(false);
                 }
             },
         );
@@ -411,6 +626,7 @@ fn build_ui(app: &Application) {
         let cfg_rc = Rc::clone(&config);
         let status_lbl = status_label.clone();
         let tx = apply_tx.clone();
+        let wake_c = Arc::clone(&ui_wake_pipe);
         Rc::new(move |close_after: bool| {
             let (item_opt, bw) = {
                 let g = car.borrow();
@@ -420,6 +636,7 @@ fn build_ui(app: &Application) {
             let cfg = cfg_rc.borrow().clone();
             status_lbl.set_text("Применение...");
             let tx_c = tx.clone();
+            let wake_t = Arc::clone(&wake_c);
 
             thread::spawn(move || {
                 if let Err(e) = apply_wallpaper(&item, bw, &cfg) {
@@ -428,6 +645,7 @@ fn build_ui(app: &Application) {
                         error: Some(format!("Ошибка обоев: {e}")),
                         close_after: false,
                     });
+                    wake_t.notify();
                     return;
                 }
 
@@ -441,6 +659,7 @@ fn build_ui(app: &Application) {
                                 error: Some(format!("Обои применены, ошибка палитры: {e}")),
                                 close_after,
                             });
+                            wake_t.notify();
                             return;
                         }
                     }
@@ -451,15 +670,16 @@ fn build_ui(app: &Application) {
                     error: None,
                     close_after,
                 });
+                wake_t.notify();
             });
         })
     };
 
-    // Helper to switch B&W filter
+    // Helper to switch B&W filter (instantaneous in GL shader!)
     let set_bw_mode = {
         let car = Rc::clone(&carousel);
         let refresh = Rc::clone(&refresh_info_and_filter_cards);
-        let da = drawing_area.clone();
+        let ga = gl_area.clone();
         Rc::new(move |enabled: bool| {
             {
                 let mut g = car.borrow_mut();
@@ -469,7 +689,7 @@ fn build_ui(app: &Application) {
                 g.bw = enabled;
             }
             refresh();
-            da.queue_draw();
+            ga.queue_render();
         })
     };
 
@@ -495,8 +715,10 @@ fn build_ui(app: &Application) {
     {
         let win = window.clone();
         let car = Rc::clone(&carousel);
+        let rend = Rc::clone(&gl_renderer);
         back_btn.connect_clicked(move |_| {
             car.borrow_mut().stop_video();
+            rend.borrow_mut().stop_video();
             win.close();
         });
     }
@@ -504,11 +726,14 @@ fn build_ui(app: &Application) {
         let settings_holder = Rc::clone(&settings_overlay_rc);
         let cfg_rc = Rc::clone(&config);
         let pal_rc = Rc::clone(&active_palette);
+        let rend = Rc::clone(&gl_renderer);
         settings_btn.connect_clicked(move |_| {
             if let Some(s) = settings_holder.borrow().as_ref() {
                 if s.is_visible() {
                     s.hide();
+                    rend.borrow().set_video_paused(false);
                 } else {
+                    rend.borrow().set_video_paused(true);
                     s.sync_from_config(&cfg_rc.borrow());
                     s.update_palette_swatches(&pal_rc.borrow());
                     s.show();
@@ -521,8 +746,9 @@ fn build_ui(app: &Application) {
     {
         let car = Rc::clone(&carousel);
         let refresh = Rc::clone(&refresh_info_and_filter_cards);
-        let da = drawing_area.clone();
+        let ga = gl_area.clone();
         let win = window.clone();
+        let rend = Rc::clone(&gl_renderer);
         let apply = Rc::clone(&trigger_apply);
         let settings_holder = Rc::clone(&settings_overlay_rc);
         let click = GestureClick::new();
@@ -537,54 +763,82 @@ fn build_ui(app: &Application) {
                 let was_selected = car.borrow().selected == idx;
                 if was_selected && n_press >= 2 {
                     apply(true);
-                } else if !was_selected {
-                    car.borrow_mut().select(idx);
+                } else if car.borrow_mut().select(idx) {
                     refresh();
-                    da.queue_draw();
+                    ga.queue_render();
                 }
             } else {
-                // Click outside cards closes overlay
                 car.borrow_mut().stop_video();
+                rend.borrow_mut().stop_video();
                 win.close();
             }
         });
-        drawing_area.add_controller(click);
+        gl_area.add_controller(click);
     }
 
-    // Scroll wheel navigation
+    // Smooth mouse wheel & touchpad navigation
     {
         let car = Rc::clone(&carousel);
         let refresh = Rc::clone(&refresh_info_and_filter_cards);
-        let da = drawing_area.clone();
+        let ga = gl_area.clone();
         let settings_holder = Rc::clone(&settings_overlay_rc);
+        let scroll_accum = Rc::new(Cell::new(0.0_f64));
+        let last_scroll_at = Rc::new(Cell::new(Instant::now()));
+
         let scroll = EventControllerScroll::new(EventControllerScrollFlags::BOTH_AXES);
-        scroll.connect_scroll(move |_ctrl, dx, dy| {
+        scroll.connect_scroll(move |ctrl, dx, dy| {
             if let Some(s) = settings_holder.borrow().as_ref() {
                 if s.is_visible() {
                     return glib::Propagation::Proceed;
                 }
             }
-            let delta = if dy.abs() > dx.abs() { dy } else { dx };
-            if delta > 0.1 {
-                car.borrow_mut().step(1);
+            let raw = if dy.abs() > dx.abs() { dy } else { dx };
+            if raw.abs() < 1e-4 {
+                return glib::Propagation::Stop;
+            }
+
+            let now = Instant::now();
+            let mut accum = scroll_accum.get();
+            if now.duration_since(last_scroll_at.get()) > Duration::from_millis(180)
+                || (accum != 0.0 && raw.signum() != accum.signum())
+            {
+                accum = 0.0;
+            }
+            last_scroll_at.set(now);
+
+            let normalized = match ctrl.unit() {
+                gdk::ScrollUnit::Surface => raw / 44.0,
+                _ => raw,
+            };
+            accum += normalized;
+
+            let mut steps: isize = 0;
+            while accum >= 0.85 {
+                steps += 1;
+                accum = (accum - 1.0).max(0.0);
+            }
+            while accum <= -0.85 {
+                steps -= 1;
+                accum = (accum + 1.0).min(0.0);
+            }
+            scroll_accum.set(accum);
+
+            if steps != 0 && car.borrow_mut().step(steps) {
                 refresh();
-                da.queue_draw();
-            } else if delta < -0.1 {
-                car.borrow_mut().step(-1);
-                refresh();
-                da.queue_draw();
+                ga.queue_render();
             }
             glib::Propagation::Stop
         });
-        drawing_area.add_controller(scroll);
+        gl_area.add_controller(scroll);
     }
 
     // Keyboard navigation
     {
         let car = Rc::clone(&carousel);
         let refresh = Rc::clone(&refresh_info_and_filter_cards);
-        let da = drawing_area.clone();
+        let ga = gl_area.clone();
         let win = window.clone();
+        let rend = Rc::clone(&gl_renderer);
         let apply = Rc::clone(&trigger_apply);
         let set_bw = Rc::clone(&set_bw_mode);
         let settings_holder = Rc::clone(&settings_overlay_rc);
@@ -604,6 +858,7 @@ fn build_ui(app: &Application) {
                     if let Some(s) = settings_holder.borrow().as_ref() {
                         s.hide();
                     }
+                    rend.borrow().set_video_paused(false);
                     return glib::Propagation::Stop;
                 }
                 return glib::Propagation::Proceed;
@@ -612,44 +867,51 @@ fn build_ui(app: &Application) {
             match key {
                 gdk::Key::Escape | gdk::Key::q => {
                     car.borrow_mut().stop_video();
+                    rend.borrow_mut().stop_video();
                     win.close();
                     glib::Propagation::Stop
                 }
                 gdk::Key::Left | gdk::Key::a | gdk::Key::h => {
-                    car.borrow_mut().step(-1);
-                    refresh();
-                    da.queue_draw();
+                    if car.borrow_mut().step(-1) {
+                        refresh();
+                        ga.queue_render();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Right | gdk::Key::d | gdk::Key::l => {
-                    car.borrow_mut().step(1);
-                    refresh();
-                    da.queue_draw();
+                    if car.borrow_mut().step(1) {
+                        refresh();
+                        ga.queue_render();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Page_Up => {
-                    car.borrow_mut().step(-5);
-                    refresh();
-                    da.queue_draw();
+                    if car.borrow_mut().step(-5) {
+                        refresh();
+                        ga.queue_render();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Page_Down => {
-                    car.borrow_mut().step(5);
-                    refresh();
-                    da.queue_draw();
+                    if car.borrow_mut().step(5) {
+                        refresh();
+                        ga.queue_render();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Home => {
-                    car.borrow_mut().select(0);
-                    refresh();
-                    da.queue_draw();
+                    if car.borrow_mut().select(0) {
+                        refresh();
+                        ga.queue_render();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::End => {
                     let last = car.borrow().items.len().saturating_sub(1);
-                    car.borrow_mut().select(last);
-                    refresh();
-                    da.queue_draw();
+                    if car.borrow_mut().select(last) {
+                        refresh();
+                        ga.queue_render();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::b | gdk::Key::f => {
@@ -667,6 +929,7 @@ fn build_ui(app: &Application) {
                 }
                 gdk::Key::s => {
                     if let Some(s) = settings_holder.borrow().as_ref() {
+                        rend.borrow().set_video_paused(true);
                         s.sync_from_config(&cfg_rc.borrow());
                         s.update_palette_swatches(&pal_rc.borrow());
                         s.show();
@@ -679,131 +942,60 @@ fn build_ui(app: &Application) {
         window.add_controller(key_ctrl);
     }
 
-    // Native Wayland VSync frame-clock animation (runs at monitor refresh rate, e.g. 200Hz)
-    let last_frame_us = Rc::new(RefCell::new(None::<i64>));
-    let last_alloc_h = Rc::new(RefCell::new(0i32));
+    // Purely event-driven wakeup via epoll pipe (0 wakeups/sec when idle!)
+    let ipc_rx = ipc::start_ipc_listener(Arc::clone(&ui_wake_pipe));
     {
+        let pipe_c = Arc::clone(&ui_wake_pipe);
         let car = Rc::clone(&carousel);
-        let top_p = top_pill.clone();
-        let bot_d = bottom_dock.clone();
-        let normal_p = normal_preview.clone();
-        let bw_p = bw_preview.clone();
-        let last_us = Rc::clone(&last_frame_us);
-        let alloc_h_rc = Rc::clone(&last_alloc_h);
-
-        drawing_area.add_tick_callback(move |da, clock| {
-            let alloc_h = da.height();
-            if alloc_h > 100 && *alloc_h_rc.borrow() != alloc_h {
-                *alloc_h_rc.borrow_mut() = alloc_h;
-                let h = alloc_h as f64;
-                let card_h = (h * 0.66).clamp(260.0, 680.0);
-                let top_y = (h - card_h) * 0.45;
-                let bottom_y = top_y + card_h;
-                top_p.set_margin_top((top_y - 52.0).max(12.0) as i32);
-                bot_d.set_margin_bottom((h - bottom_y - 26.0).max(58.0) as i32);
-            }
-
-            let frame_us = clock.frame_time();
-            let dt = {
-                let mut prev = last_us.borrow_mut();
-                let dt = prev
-                    .map(|p| ((frame_us - p) as f64 / 1_000_000.0).clamp(0.001, 0.033))
-                    .unwrap_or(0.008);
-                *prev = Some(frame_us);
-                dt
-            };
-
-            let had_center_thumb = {
-                let g = car.borrow();
-                g.thumbs.contains_key(&g.selected)
-            };
-
-            if car.borrow_mut().tick(dt) {
-                da.queue_draw();
-                let has_center_thumb = {
-                    let g = car.borrow();
-                    g.thumbs.contains_key(&g.selected)
-                };
-                if !had_center_thumb && has_center_thumb {
-                    normal_p.queue_draw();
-                    bw_p.queue_draw();
-                }
-            }
-
-            glib::ControlFlow::Continue
-        });
-    }
-
-    // Lightweight background poll for IPC toggle, debounced palette preview, and apply results
-    let ipc_rx = ipc::start_ipc_listener();
-    {
-        let car = Rc::clone(&carousel);
-        let da = drawing_area.clone();
+        let ga = gl_area.clone();
         let win = window.clone();
+        let rend = Rc::clone(&gl_renderer);
         let seq_rc = Rc::clone(&preview_seq);
         let prev_pal_rc = Rc::clone(&preview_palette);
         let act_pal_rc = Rc::clone(&active_palette);
         let cache_rc = Rc::clone(&preview_cache);
-        let pending_rc = Rc::clone(&pending_palette_job);
-        let pal_tx_c = pal_tx.clone();
         let update_dots = Rc::clone(&update_preview_dots);
         let css_prov = css_provider.clone();
         let status_lbl = status_label.clone();
         let settings_holder = Rc::clone(&settings_overlay_rc);
+        let normal_p = normal_preview.clone();
+        let bw_p = bw_preview.clone();
 
-        glib::timeout_add_local(Duration::from_millis(40), move || {
+        glib::unix_fd_add_local(ui_wake_pipe.read_fd, glib::IOCondition::IN, move |_fd, _cond| {
+            pipe_c.drain();
+
             if !win.is_visible() {
                 car.borrow_mut().stop_video();
+                rend.borrow_mut().stop_video();
                 return glib::ControlFlow::Break;
             }
 
-            // Check IPC toggle/close command from Hyprland keybind
             while let Ok(cmd) = ipc_rx.try_recv() {
                 if cmd == "toggle" || cmd == "close" {
                     car.borrow_mut().stop_video();
+                    rend.borrow_mut().stop_video();
                     win.close();
                     return glib::ControlFlow::Break;
                 }
             }
 
-            // Fire debounced palette preview extraction using cached thumbnail (instant, no 4K decode spike)
-            let due_job = {
-                let mut guard = pending_rc.borrow_mut();
-                if let Some((due, _, _, _)) = guard.as_ref() {
-                    if Instant::now() >= *due {
-                        guard.take()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((_, seq, item, bw)) = due_job {
-                let tx_c = pal_tx_c.clone();
-                thread::spawn(move || {
-                    let sample_path = ensure_thumbnail(&item).unwrap_or_else(|_| item.path.clone());
-                    if let Ok(mut pal) = extract_palette_from_path(&sample_path, bw) {
-                        pal.wallpaper = item.path.to_string_lossy().to_string();
-                        let _ = tx_c.send(PreviewPaletteMsg {
-                            seq,
-                            key: (item.path, bw),
-                            palette: pal,
-                        });
-                    }
-                });
+            let (thumbs_any, selected_loaded) = car.borrow_mut().drain_thumbs();
+            if thumbs_any {
+                ga.queue_render();
+            }
+            if selected_loaded {
+                normal_p.queue_draw();
+                bw_p.queue_draw();
             }
 
-            // Update 8-color preview dots from background extractor
             while let Ok(msg) = pal_rx.try_recv() {
                 cache_rc.borrow_mut().insert(msg.key, msg.palette.clone());
-                if msg.seq == *seq_rc.borrow() {
+                if msg.seq == seq_rc.get() {
                     *prev_pal_rc.borrow_mut() = msg.palette.clone();
                     update_dots(&msg.palette);
                 }
             }
 
-            // Handle wallpaper/palette apply completion and re-theme UI live!
             while let Ok(res) = apply_rx.try_recv() {
                 if let Some(pal) = res.palette {
                     *act_pal_rc.borrow_mut() = pal.clone();
@@ -814,7 +1006,7 @@ fn build_ui(app: &Application) {
                         s.update_palette_swatches(&pal);
                     }
                     update_dots(&prev_pal_rc.borrow());
-                    da.queue_draw();
+                    ga.queue_render();
                 }
                 if let Some(err) = res.error {
                     status_lbl.set_text(&err);
@@ -823,6 +1015,7 @@ fn build_ui(app: &Application) {
                 }
                 if res.close_after {
                     car.borrow_mut().stop_video();
+                    rend.borrow_mut().stop_video();
                     win.close();
                     return glib::ControlFlow::Break;
                 }
@@ -837,12 +1030,51 @@ fn build_ui(app: &Application) {
     window.set_child(Some(&overlay));
     window.connect_close_request({
         let car = Rc::clone(&carousel);
+        let rend = Rc::clone(&gl_renderer);
         move |_| {
             car.borrow_mut().stop_video();
+            rend.borrow_mut().stop_video();
             glib::Propagation::Proceed
         }
     });
     window.present();
+}
+
+fn draw_palette_dots(cr: &cairo::Context, pal: &EightColorPalette, border: Rgb) {
+    let size = 18.0;
+    let gap = 5.0;
+    let r = 5.0;
+    for (i, hex) in pal.colors.iter().enumerate() {
+        let Ok(rgb) = Rgb::from_hex(hex) else {
+            continue;
+        };
+        let x = i as f64 * (size + gap) + 0.5;
+        let y = 1.0;
+        let w = size - 1.0;
+        let h = size - 1.0;
+
+        cr.new_sub_path();
+        cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+        cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+        cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        cr.arc(x + r, y + r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+        cr.close_path();
+
+        cr.set_source_rgb(
+            rgb.r as f64 / 255.0,
+            rgb.g as f64 / 255.0,
+            rgb.b as f64 / 255.0,
+        );
+        let _ = cr.fill_preserve();
+
+        cr.set_source_rgb(
+            border.r as f64 / 255.0,
+            border.g as f64 / 255.0,
+            border.b as f64 / 255.0,
+        );
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    }
 }
 
 fn make_filter_card(caption: &str) -> (Button, DrawingArea) {
@@ -878,7 +1110,7 @@ fn draw_filter_thumb(cr: &cairo::Context, w: f64, h: f64, car: &CarouselState, b
     cr.set_source_rgb(bg.r as f64 / 255.0, bg.g as f64 / 255.0, bg.b as f64 / 255.0);
     cr.paint().ok();
 
-    if let Some(pair) = car.thumbs.get(&car.selected) {
+    if let Some(pair) = car.mini_thumbs.get(&car.selected) {
         let surf = if bw { &pair.bw } else { &pair.color };
         let iw = surf.width() as f64;
         let ih = surf.height() as f64;

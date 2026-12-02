@@ -1,157 +1,69 @@
+use crate::gl_renderer::WakePipe;
 use crate::theme::ThemeColors;
 use gtk4::cairo;
 use image::imageops::FilterType;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use wallpal_core::media::{MediaItem, MediaKind, ensure_thumbnail};
-use wallpal_core::palette_extract::Rgb;
+use wallpal_core::media::{MediaItem, MediaKind, ensure_thumbnail, thumbnail_path};
 
-pub struct ThumbPair {
+const MAX_PRELOAD_RADIUS: usize = 16;
+
+pub struct MiniThumbPair {
     pub color: cairo::ImageSurface,
     pub bw: cairo::ImageSurface,
 }
 
+pub struct PendingGpuUpload {
+    pub index: usize,
+    pub width: i32,
+    pub height: i32,
+    pub rgba: Vec<u8>,
+}
+
 struct LoadedThumb {
+    generation: u64,
     index: usize,
     width: i32,
     height: i32,
-    bgra_color: Vec<u8>,
-    bgra_bw: Vec<u8>,
+    rgba: Vec<u8>,
+    mini: Option<(i32, i32, Vec<u8>, Vec<u8>)>,
 }
 
-struct VideoFrame {
-    width: i32,
-    height: i32,
-    bgra: Vec<u8>,
+#[derive(Debug, Clone, Copy)]
+pub struct CardGeometry {
+    pub index: usize,
+    pub x: f64,
+    pub top_y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub skew: f64,
 }
 
-pub struct VideoPlayer {
-    stop_flag: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-    latest_frame: Arc<Mutex<Option<VideoFrame>>>,
-    pub path: PathBuf,
-}
-
-impl VideoPlayer {
-    pub fn start(path: PathBuf) -> Self {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let child_arc: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let latest_frame: Arc<Mutex<Option<VideoFrame>>> = Arc::new(Mutex::new(None));
-
-        let stop_clone = Arc::clone(&stop_flag);
-        let child_clone = Arc::clone(&child_arc);
-        let frame_clone = Arc::clone(&latest_frame);
-        let path_clone = path.clone();
-
-        thread::spawn(move || {
-            let w: i32 = 768;
-            let h: i32 = 432;
-            let vf = format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}");
-            let Ok(mut proc) = Command::new("ffmpeg")
-                .args([
-                    "-stream_loop",
-                    "-1",
-                    "-re",
-                    "-v",
-                    "error",
-                    "-i",
-                ])
-                .arg(&path_clone)
-                .args([
-                    "-an",
-                    "-vf",
-                    &vf,
-                    "-r",
-                    "24",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "bgra",
-                    "-",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return;
-            };
-
-            let Some(mut stdout) = proc.stdout.take() else {
-                let _ = proc.kill();
-                let _ = proc.wait();
-                return;
-            };
-
-            if let Ok(mut guard) = child_clone.lock() {
-                *guard = Some(proc);
-            }
-
-            let frame_bytes = (w * h * 4) as usize;
-            let mut buf = vec![0u8; frame_bytes];
-
-            while !stop_clone.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                if let Ok(mut guard) = frame_clone.lock() {
-                    *guard = Some(VideoFrame {
-                        width: w,
-                        height: h,
-                        bgra: buf.clone(),
-                    });
-                }
-            }
-
-            if let Ok(mut guard) = child_clone.lock() {
-                if let Some(mut c) = guard.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-        });
-
-        Self {
-            stop_flag,
-            child: child_arc,
-            latest_frame,
-            path,
+impl CardGeometry {
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        if py < self.top_y || py > self.top_y + self.h {
+            return false;
         }
-    }
-
-    pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut c) = guard.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-    }
-
-    pub fn take_latest_surface(&self, bw: bool) -> Option<cairo::ImageSurface> {
-        let frame = {
-            let mut guard = self.latest_frame.lock().ok()?;
-            guard.take()?
-        };
-        let mut data = frame.bgra;
-        if bw {
-            apply_bw_bgra_in_place(&mut data);
-        }
-        make_cairo_surface(frame.width, frame.height, data)
+        let t = (self.top_y + self.h - py) / self.h;
+        let left_x = self.x + self.skew * t;
+        let right_x = left_x + self.w;
+        px >= left_x && px <= right_x
     }
 }
 
-impl Drop for VideoPlayer {
-    fn drop(&mut self) {
-        self.stop();
-    }
+struct LoaderQueues {
+    fast: Vec<usize>,
+    slow: Vec<usize>,
+}
+
+struct LoaderSignal {
+    queues: Mutex<LoaderQueues>,
+    cv: Condvar,
 }
 
 pub struct CarouselState {
@@ -161,40 +73,32 @@ pub struct CarouselState {
     pub velocity: f64,
     pub bw: bool,
     pub live_video_preview: bool,
-    pub thumbs: HashMap<usize, ThumbPair>,
+    pub mini_thumbs: HashMap<usize, MiniThumbPair>,
     pub theme: ThemeColors,
-    pub active_video_surface: Option<cairo::ImageSurface>,
-    video_player: Option<VideoPlayer>,
+    pending_gpu_uploads: Vec<PendingGpuUpload>,
+    clear_gpu_textures: bool,
     pending_video_at: Option<Instant>,
+    pending_video_cmd: Option<Option<PathBuf>>,
+    active_video_target: Option<PathBuf>,
     thumb_rx: Receiver<LoadedThumb>,
-    generation: Arc<Mutex<u64>>,
+    thumb_wake: Option<Arc<WakePipe>>,
+    generation: Arc<AtomicU64>,
+    selected_atomic: Arc<AtomicUsize>,
+    loader_signal: Option<Arc<LoaderSignal>>,
     card_geometries: Vec<CardGeometry>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CardGeometry {
-    index: usize,
-    x: f64,
-    top_y: f64,
-    w: f64,
-    h: f64,
-    skew: f64,
-}
-
-impl CardGeometry {
-    fn contains(&self, px: f64, py: f64) -> bool {
-        if py < self.top_y || py > self.top_y + self.h {
-            return false;
-        }
-        let t = (self.top_y + self.h - py) / self.h; // 1 at top, 0 at bottom
-        let left_x = self.x + self.skew * t;
-        let right_x = left_x + self.w;
-        px >= left_x && px <= right_x
-    }
+    widths_scratch: Vec<f64>,
+    lefts_scratch: Vec<f64>,
 }
 
 impl CarouselState {
-    pub fn new(items: Vec<MediaItem>, selected: usize, bw: bool, live_video_preview: bool, theme: ThemeColors) -> Self {
+    pub fn new(
+        items: Vec<MediaItem>,
+        selected: usize,
+        bw: bool,
+        live_video_preview: bool,
+        theme: ThemeColors,
+        thumb_wake: Option<Arc<WakePipe>>,
+    ) -> Self {
         let (_tx, rx) = mpsc::channel();
         let mut state = Self {
             items,
@@ -203,14 +107,21 @@ impl CarouselState {
             velocity: 0.0,
             bw,
             live_video_preview,
-            thumbs: HashMap::new(),
+            mini_thumbs: HashMap::new(),
             theme,
-            active_video_surface: None,
-            video_player: None,
+            pending_gpu_uploads: Vec::new(),
+            clear_gpu_textures: false,
             pending_video_at: None,
+            pending_video_cmd: None,
+            active_video_target: None,
             thumb_rx: rx,
-            generation: Arc::new(Mutex::new(0)),
+            thumb_wake,
+            generation: Arc::new(AtomicU64::new(0)),
+            selected_atomic: Arc::new(AtomicUsize::new(0)),
+            loader_signal: None,
             card_geometries: Vec::new(),
+            widths_scratch: Vec::new(),
+            lefts_scratch: Vec::new(),
         };
         state.set_items(state.items.clone(), selected);
         state
@@ -218,37 +129,50 @@ impl CarouselState {
 
     pub fn set_items(&mut self, items: Vec<MediaItem>, selected: usize) {
         self.stop_video();
-        self.thumbs.clear();
+        if let Some(sig) = &self.loader_signal {
+            sig.cv.notify_all();
+        }
+        self.mini_thumbs.clear();
+        self.pending_gpu_uploads.clear();
+        self.clear_gpu_textures = true;
         self.items = items;
         self.selected = if self.items.is_empty() {
             0
         } else {
             selected.min(self.items.len() - 1)
         };
+        self.selected_atomic.store(self.selected, Ordering::Relaxed);
         self.animated_pos = self.selected as f64;
         self.velocity = 0.0;
         self.start_thumb_loader();
         self.schedule_video_player();
     }
 
-    pub fn select(&mut self, idx: usize) {
+    pub fn select(&mut self, idx: usize) -> bool {
         if self.items.is_empty() {
-            return;
+            return false;
         }
         let clamped = idx.min(self.items.len() - 1);
         if clamped != self.selected {
             self.selected = clamped;
+            self.selected_atomic.store(clamped, Ordering::Relaxed);
+            if let Some(sig) = &self.loader_signal {
+                sig.cv.notify_all();
+            }
             self.schedule_video_player();
+            true
+        } else {
+            false
         }
     }
 
-    pub fn step(&mut self, delta: isize) {
+    pub fn step(&mut self, delta: isize) -> bool {
         if self.items.is_empty() {
-            return;
+            return false;
         }
         let len = self.items.len() as isize;
         let next = (self.selected as isize + delta).clamp(0, len - 1) as usize;
-        self.select(next);
+        self.select(next)
     }
 
     pub fn current_item(&self) -> Option<&MediaItem> {
@@ -257,10 +181,9 @@ impl CarouselState {
 
     pub fn stop_video(&mut self) {
         self.pending_video_at = None;
-        if let Some(vp) = self.video_player.take() {
-            vp.stop();
+        if self.active_video_target.take().is_some() {
+            self.pending_video_cmd = Some(None);
         }
-        self.active_video_surface = None;
     }
 
     pub fn set_live_video_preview(&mut self, enabled: bool) {
@@ -270,6 +193,28 @@ impl CarouselState {
         } else {
             self.schedule_video_player();
         }
+    }
+
+    pub fn take_video_command(&mut self) -> Option<Option<PathBuf>> {
+        self.pending_video_cmd.take()
+    }
+
+    pub fn has_pending_video(&self) -> bool {
+        self.pending_video_at.is_some()
+    }
+
+    pub fn clear_gpu_textures_flag(&mut self) -> bool {
+        let was = self.clear_gpu_textures;
+        self.clear_gpu_textures = false;
+        was
+    }
+
+    pub fn take_pending_gpu_uploads(&mut self) -> Vec<PendingGpuUpload> {
+        std::mem::take(&mut self.pending_gpu_uploads)
+    }
+
+    pub fn clear_geometries(&mut self) {
+        self.card_geometries.clear();
     }
 
     fn schedule_video_player(&mut self) {
@@ -285,154 +230,193 @@ impl CarouselState {
             self.stop_video();
             return;
         }
-        if let Some(vp) = &self.video_player {
-            if vp.path == item.path {
-                return;
-            }
+        if self.active_video_target.as_ref() == Some(&item.path) {
+            return;
         }
         self.stop_video();
-        self.pending_video_at = Some(Instant::now() + Duration::from_millis(220));
+        self.pending_video_at = Some(Instant::now() + Duration::from_millis(260));
     }
 
-    fn maybe_start_pending_video(&mut self) {
-        let Some(due) = self.pending_video_at else {
-            return;
-        };
+    /// Trigger pending video playback if its debounce expired and spring has settled.
+    /// Returns `Some(true)` if started, `Some(false)` if nothing pending, or `None` if still waiting on spring/due time.
+    pub fn try_start_pending_video(&mut self) -> Option<bool> {
+        let due = self.pending_video_at?;
         if Instant::now() < due {
-            return;
+            return None;
+        }
+        if (self.selected as f64 - self.animated_pos).abs() > 0.18 {
+            return None;
         }
         self.pending_video_at = None;
         if !self.live_video_preview {
-            return;
+            return Some(false);
         }
         if let Some(item) = self.items.get(self.selected) {
             if item.kind == MediaKind::Video {
-                self.video_player = Some(VideoPlayer::start(item.path.clone()));
+                self.active_video_target = Some(item.path.clone());
+                self.pending_video_cmd = Some(Some(item.path.clone()));
+                return Some(true);
             }
         }
+        Some(false)
     }
 
     fn start_thumb_loader(&mut self) {
         let (tx, rx) = mpsc::channel::<LoadedThumb>();
         self.thumb_rx = rx;
-        let gen_val = {
-            let mut g = self.generation.lock().unwrap();
-            *g += 1;
-            *g
-        };
+        let gen_val = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         if self.items.is_empty() {
+            self.loader_signal = None;
             return;
         }
 
-        // Order indices outward from current selected item so visible cards load first!
         let n = self.items.len();
-        let center = self.selected;
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&i| i.abs_diff(center));
+        let mut fast = Vec::new();
+        let mut slow = Vec::new();
+        for i in 0..n {
+            if thumbnail_path(&self.items[i]).exists() {
+                fast.push(i);
+            } else {
+                slow.push(i);
+            }
+        }
 
-        let items = self.items.clone();
+        let signal = Arc::new(LoaderSignal {
+            queues: Mutex::new(LoaderQueues { fast, slow }),
+            cv: Condvar::new(),
+        });
+        self.loader_signal = Some(Arc::clone(&signal));
+
+        let items = Arc::new(self.items.clone());
         let gen_arc = Arc::clone(&self.generation);
+        let sel_arc = Arc::clone(&self.selected_atomic);
+
+        // Single prioritized worker thread (cached JPEGs first, then uncached within radius)
+        // so background thumbnail loading never spikes multi-core CPU during scrolling.
+        let sig = Arc::clone(&signal);
+        let items_ref = Arc::clone(&items);
+        let tx_w: Sender<LoadedThumb> = tx;
+        let gen_w = Arc::clone(&gen_arc);
+        let sel_w = Arc::clone(&sel_arc);
+        let wake_w = self.thumb_wake.clone();
 
         thread::spawn(move || {
-            let workers = 3usize;
-            let queue = Arc::new(Mutex::new(order.into_iter()));
-            let mut handles = Vec::new();
-            for _ in 0..workers {
-                let q = Arc::clone(&queue);
-                let items_ref = items.clone();
-                let tx_w: Sender<LoadedThumb> = tx.clone();
-                let gen_w = Arc::clone(&gen_arc);
-                handles.push(thread::spawn(move || {
+            loop {
+                let idx = {
+                    let mut guard = sig.queues.lock().unwrap();
                     loop {
-                        if *gen_w.lock().unwrap() != gen_val {
-                            break;
+                        if gen_w.load(Ordering::Relaxed) != gen_val {
+                            return;
                         }
-                        let idx = {
-                            let mut guard = q.lock().unwrap();
-                            guard.next()
-                        };
-                        let Some(idx) = idx else { break };
-                        let item = &items_ref[idx];
-                        if let Some(loaded) = load_thumb_bgra(idx, item) {
-                            if tx_w.send(loaded).is_err() {
-                                break;
-                            }
+                        if guard.fast.is_empty() && guard.slow.is_empty() {
+                            return;
                         }
+                        let center = sel_w.load(Ordering::Relaxed);
+                        let picked =
+                            pop_closest_in_radius(&mut guard.fast, center, MAX_PRELOAD_RADIUS)
+                                .or_else(|| {
+                                    pop_closest_in_radius(
+                                        &mut guard.slow,
+                                        center,
+                                        MAX_PRELOAD_RADIUS,
+                                    )
+                                });
+                        if let Some(i) = picked {
+                            break i;
+                        }
+                        guard = sig.cv.wait(guard).unwrap();
                     }
-                }));
-            }
-            for h in handles {
-                let _ = h.join();
+                };
+
+                if let Some(loaded) = load_thumb_rgba(gen_val, idx, &items_ref[idx]) {
+                    if tx_w.send(loaded).is_err() {
+                        break;
+                    }
+                    if let Some(w) = &wake_w {
+                        w.notify();
+                    }
+                }
             }
         });
     }
 
-    /// Tick animation, drain loaded thumbnails, and fetch latest video frame.
-    /// Returns true if a redraw is needed.
-    pub fn tick(&mut self, dt_secs: f64) -> bool {
-        let mut dirty = false;
+    /// Drain newly loaded thumbnails from background workers.
+    /// Returns `(any_loaded, selected_loaded)`.
+    pub fn drain_thumbs(&mut self) -> (bool, bool) {
+        let mut any = false;
+        let mut selected_hit = false;
+        let cur_gen = self.generation.load(Ordering::Relaxed);
 
-        // Drain up to 4 thumbnails per frame to avoid blocking UI thread
-        for _ in 0..4 {
-            match self.thumb_rx.try_recv() {
-                Ok(t) => {
-                    if let (Some(c_surf), Some(b_surf)) = (
-                        make_cairo_surface(t.width, t.height, t.bgra_color),
-                        make_cairo_surface(t.width, t.height, t.bgra_bw),
-                    ) {
-                        self.thumbs.insert(
-                            t.index,
-                            ThumbPair {
-                                color: c_surf,
-                                bw: b_surf,
-                            },
-                        );
-                        dirty = true;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(t) = self.thumb_rx.try_recv() {
+            if t.generation != cur_gen {
+                continue;
             }
+            if t.index == self.selected {
+                selected_hit = true;
+            }
+            if let Some((mw, mh, c_bgra, b_bgra)) = t.mini {
+                if let (Some(c_surf), Some(b_surf)) = (
+                    make_cairo_surface(mw, mh, c_bgra),
+                    make_cairo_surface(mw, mh, b_bgra),
+                ) {
+                    if self.mini_thumbs.len() >= 160 {
+                        self.mini_thumbs.clear();
+                    }
+                    self.mini_thumbs.insert(
+                        t.index,
+                        MiniThumbPair {
+                            color: c_surf,
+                            bw: b_surf,
+                        },
+                    );
+                }
+            }
+            self.pending_gpu_uploads.push(PendingGpuUpload {
+                index: t.index,
+                width: t.width,
+                height: t.height,
+                rgba: t.rgba,
+            });
+            any = true;
         }
+        (any, selected_hit)
+    }
 
-        self.maybe_start_pending_video();
-
-        // Critically damped spring animation toward selected index (smooth at 60-240Hz)
+    /// Advance spring physics. Returns true if still animating and redraw is needed.
+    pub fn tick_spring(&mut self, dt_secs: f64) -> bool {
         let target = self.selected as f64;
         let diff = target - self.animated_pos;
-        if diff.abs() > 0.0004 || self.velocity.abs() > 0.0015 {
-            let stiffness = 220.0_f64;
-            let damping = 2.0 * stiffness.sqrt();
-            let substeps = 2;
-            let h = dt_secs / substeps as f64;
-            for _ in 0..substeps {
-                let accel = stiffness * (target - self.animated_pos) - damping * self.velocity;
-                self.velocity += accel * h;
-                self.animated_pos += self.velocity * h;
-            }
-            if (target - self.animated_pos).abs() < 0.0004 && self.velocity.abs() < 0.0015 {
+        if diff.abs() > 0.0005 || self.velocity.abs() > 0.002 {
+            let w = 45.0_f64;
+            let x0 = self.animated_pos - target;
+            let v0 = self.velocity;
+            let c1 = x0;
+            let c2 = v0 + w * x0;
+            let exp = (-w * dt_secs).exp();
+            self.animated_pos = target + (c1 + c2 * dt_secs) * exp;
+            self.velocity = (c2 - w * (c1 + c2 * dt_secs)) * exp;
+
+            if (target - self.animated_pos).abs() < 0.0005 && self.velocity.abs() < 0.002 {
                 self.animated_pos = target;
                 self.velocity = 0.0;
             }
-            dirty = true;
+            true
         } else if (self.animated_pos - target).abs() > 0.0 {
             self.animated_pos = target;
             self.velocity = 0.0;
-            dirty = true;
+            true
+        } else {
+            false
         }
+    }
 
-        if let Some(vp) = &self.video_player {
-            if let Some(surf) = vp.take_latest_surface(self.bw) {
-                self.active_video_surface = Some(surf);
-                dirty = true;
-            }
-        }
-
-        dirty
+    pub fn is_spring_animating(&self) -> bool {
+        (self.selected as f64 - self.animated_pos).abs() > 0.0 || self.velocity.abs() > 0.0
     }
 
     pub fn hit_test(&self, x: f64, y: f64) -> Option<usize> {
-        for geom in &self.card_geometries {
+        for geom in self.card_geometries.iter().rev() {
             if geom.contains(x, y) {
                 return Some(geom.index);
             }
@@ -440,12 +424,16 @@ impl CarouselState {
         None
     }
 
-    pub fn draw(&mut self, cr: &cairo::Context, width: f64, height: f64) {
+    /// Compute visible cards sorted back-to-front (farthest first, focused last)
+    /// and update `card_geometries` for hit testing.
+    pub fn compute_visible_cards(
+        &mut self,
+        width: f64,
+        height: f64,
+    ) -> Vec<(CardGeometry, bool, f64)> {
         self.card_geometries.clear();
-
-        if self.items.is_empty() {
-            self.draw_empty_state(cr, width, height);
-            return;
+        if self.items.is_empty() || width <= 0.0 || height <= 0.0 {
+            return Vec::new();
         }
 
         let card_h = (height * 0.66).clamp(260.0, 680.0);
@@ -456,45 +444,34 @@ impl CarouselState {
         let gap = 12.0;
 
         let n = self.items.len();
-        let mut widths = Vec::with_capacity(n);
+        self.widths_scratch.clear();
+        self.lefts_scratch.clear();
+        let mut cursor = 0.0;
         for i in 0..n {
             let dist = (i as f64 - self.animated_pos).abs();
             let prox = (1.0 - dist).clamp(0.0, 1.0);
             let smooth = prox * prox * (3.0 - 2.0 * prox);
-            widths.push(side_w + (center_w - side_w) * smooth);
+            let w = side_w + (center_w - side_w) * smooth;
+            self.widths_scratch.push(w);
+            self.lefts_scratch.push(cursor);
+            cursor += w + gap;
         }
 
-        let mut lefts = Vec::with_capacity(n);
-        let mut cursor = 0.0;
-        for w in &widths {
-            lefts.push(cursor);
-            cursor += *w + gap;
-        }
-
-        // Interpolate horizontal center of `animated_pos`
         let base = (self.animated_pos.floor() as isize).clamp(0, (n - 1) as isize) as usize;
         let next = (base + 1).min(n - 1);
         let frac = (self.animated_pos - base as f64).clamp(0.0, 1.0);
-        let c0 = lefts[base] + widths[base] * 0.5;
-        let c1 = lefts[next] + widths[next] * 0.5;
+        let c0 = self.lefts_scratch[base] + self.widths_scratch[base] * 0.5;
+        let c1 = self.lefts_scratch[next] + self.widths_scratch[next] * 0.5;
         let focal_center = c0 + (c1 - c0) * frac;
         let shift = (width * 0.5) - (focal_center + skew * 0.5);
 
-        // Draw non-selected cards first, then selected card on top so its border is crisp
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| {
-            let da = (a as f64 - self.animated_pos).abs();
-            let db = (b as f64 - self.animated_pos).abs();
-            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        for i in order {
-            let x = lefts[i] + shift;
-            let w = widths[i];
+        let mut visible = Vec::with_capacity(24);
+        for i in 0..n {
+            let x = self.lefts_scratch[i] + shift;
+            let w = self.widths_scratch[i];
             if x + w + skew < -40.0 || x > width + 40.0 {
                 continue;
             }
-
             let geom = CardGeometry {
                 index: i,
                 x,
@@ -503,233 +480,99 @@ impl CarouselState {
                 h: card_h,
                 skew,
             };
-            self.card_geometries.push(geom);
-
             let is_focused = i == self.selected;
             let dist = (i as f64 - self.animated_pos).abs();
             let prox = (1.0 - dist).clamp(0.0, 1.0);
+            visible.push((geom, is_focused, prox));
+        }
 
-            self.draw_card(cr, &geom, is_focused, prox);
+        visible.sort_by(|a, b| {
+            let da = (a.0.index as f64 - self.animated_pos).abs();
+            let db = (b.0.index as f64 - self.animated_pos).abs();
+            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for &(geom, _, _) in &visible {
+            self.card_geometries.push(geom);
+        }
+
+        visible
+    }
+}
+
+impl Drop for CarouselState {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(sig) = &self.loader_signal {
+            sig.cv.notify_all();
         }
     }
+}
 
-    fn draw_card(&self, cr: &cairo::Context, g: &CardGeometry, is_focused: bool, prox: f64) {
-        let _ = cr.save();
-
-        // Subtle drop shadow under center card
-        if prox > 0.25 {
-            cr.new_path();
-            cr.move_to(g.x + g.skew + 6.0, g.top_y + 10.0);
-            cr.line_to(g.x + g.w + g.skew + 6.0, g.top_y + 10.0);
-            cr.line_to(g.x + g.w + 6.0, g.top_y + g.h + 10.0);
-            cr.line_to(g.x + 6.0, g.top_y + g.h + 10.0);
-            cr.close_path();
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.42 * prox);
-            let _ = cr.fill();
-        }
-
-        // Parallelogram clip path
-        trace_parallelogram(cr, g.x, g.top_y, g.w, g.h, g.skew);
-        cr.clip();
-
-        // Card placeholder background from system palette
-        set_rgb(cr, self.theme.surface, 0.92);
-        cr.rectangle(g.x - 2.0, g.top_y - 2.0, g.w + g.skew + 4.0, g.h + 4.0);
-        let _ = cr.fill();
-
-        // Determine surface to paint
-        let surface_opt: Option<&cairo::ImageSurface> = if is_focused {
-            if self.items[g.index].kind == MediaKind::Video && self.active_video_surface.is_some() {
-                self.active_video_surface.as_ref()
-            } else {
-                self.thumbs.get(&g.index).map(|tp| {
-                    if self.bw { &tp.bw } else { &tp.color }
-                })
-            }
-        } else {
-            self.thumbs.get(&g.index).map(|tp| &tp.color)
-        };
-
-        if let Some(surf) = surface_opt {
-            let img_w = surf.width() as f64;
-            let img_h = surf.height() as f64;
-            if img_w > 0.0 && img_h > 0.0 {
-                let box_w = g.w + g.skew;
-                let box_h = g.h;
-                let scale = (box_w / img_w).max(box_h / img_h);
-                let draw_w = img_w * scale;
-                let draw_h = img_h * scale;
-                let ox = g.x + (box_w - draw_w) * 0.5;
-                let oy = g.top_y + (box_h - draw_h) * 0.5;
-
-                let _ = cr.save();
-                cr.translate(ox, oy);
-                cr.scale(scale, scale);
-                let _ = cr.set_source_surface(surf, 0.0, 0.0);
-                let filter = if is_focused && self.velocity.abs() < 0.45 {
-                    cairo::Filter::Bilinear
-                } else {
-                    cairo::Filter::Fast
-                };
-                cr.source().set_filter(filter);
-                let _ = cr.paint();
-                let _ = cr.restore();
+fn pop_closest_in_radius(queue: &mut Vec<usize>, center: usize, radius: usize) -> Option<usize> {
+    if queue.is_empty() {
+        return None;
+    }
+    let mut best_pos = None;
+    let mut best_dist = usize::MAX;
+    for (pos, &idx) in queue.iter().enumerate() {
+        let d = idx.abs_diff(center);
+        if d <= radius && d < best_dist {
+            best_dist = d;
+            best_pos = Some(pos);
+            if d == 0 {
+                break;
             }
         }
-
-        // Gentle dim overlay on peripheral cards
-        if prox < 0.99 {
-            let dim = (1.0 - prox) * 0.28;
-            set_rgb(cr, self.theme.bg, dim);
-            cr.rectangle(g.x, g.top_y, g.w + g.skew, g.h);
-            let _ = cr.fill();
-        }
-
-        // Video indicator badge on video items
-        if self.items[g.index].kind == MediaKind::Video {
-            let bx = g.x + g.skew + 14.0;
-            let by = g.top_y + 14.0;
-            set_rgb(cr, self.theme.bg, 0.82);
-            draw_rounded_rect(cr, bx, by, 68.0, 22.0, 11.0);
-            let _ = cr.fill();
-
-            set_rgb(cr, self.theme.accent, 0.95);
-            draw_rounded_rect(cr, bx, by, 68.0, 22.0, 11.0);
-            cr.set_line_width(1.2);
-            let _ = cr.stroke();
-
-            set_rgb(cr, self.theme.fg, 0.96);
-            cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-            cr.set_font_size(10.5);
-            cr.move_to(bx + 10.0, by + 14.5);
-            let _ = cr.show_text("▶ VIDEO");
-        }
-
-        let _ = cr.restore();
-
-        // Crisp parallelogram border
-        trace_parallelogram(cr, g.x, g.top_y, g.w, g.h, g.skew);
-        if is_focused || prox > 0.5 {
-            set_rgb(cr, self.theme.fg, 0.85);
-            cr.set_line_width(2.2);
-        } else {
-            set_rgb(cr, self.theme.border, 0.45);
-            cr.set_line_width(1.0);
-        }
-        let _ = cr.stroke();
     }
-
-    fn draw_empty_state(&self, cr: &cairo::Context, width: f64, height: f64) {
-        let box_w = 560.0f64.min(width * 0.8);
-        let box_h = 150.0;
-        let bx = (width - box_w) * 0.5;
-        let by = (height - box_h) * 0.48;
-
-        set_rgb(cr, self.theme.surface, 0.90);
-        draw_rounded_rect(cr, bx, by, box_w, box_h, 20.0);
-        let _ = cr.fill();
-
-        set_rgb(cr, self.theme.border, 0.85);
-        draw_rounded_rect(cr, bx, by, box_w, box_h, 20.0);
-        cr.set_line_width(1.5);
-        let _ = cr.stroke();
-
-        set_rgb(cr, self.theme.fg, 0.95);
-        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-        cr.set_font_size(18.0);
-        let title = "Обои не найдены в выбранных папках";
-        if let Ok(ext) = cr.text_extents(title) {
-            cr.move_to(bx + (box_w - ext.width()) * 0.5, by + 64.0);
-            let _ = cr.show_text(title);
-        }
-
-        set_rgb(cr, self.theme.accent, 0.95);
-        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(13.5);
-        let sub = "Нажмите ⚙ Настройки (или клавишу S), чтобы добавить папки с фото и видео";
-        if let Ok(ext) = cr.text_extents(sub) {
-            cr.move_to(bx + (box_w - ext.width()) * 0.5, by + 100.0);
-            let _ = cr.show_text(sub);
-        }
-    }
+    best_pos.map(|pos| queue.swap_remove(pos))
 }
 
-fn trace_parallelogram(cr: &cairo::Context, x: f64, top_y: f64, w: f64, h: f64, skew: f64) {
-    cr.new_path();
-    cr.move_to(x + skew, top_y);
-    cr.line_to(x + w + skew, top_y);
-    cr.line_to(x + w, top_y + h);
-    cr.line_to(x, top_y + h);
-    cr.close_path();
-}
-
-fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    cr.arc(x + r, y + r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
-    cr.close_path();
-}
-
-fn set_rgb(cr: &cairo::Context, rgb: Rgb, alpha: f64) {
-    cr.set_source_rgba(
-        rgb.r as f64 / 255.0,
-        rgb.g as f64 / 255.0,
-        rgb.b as f64 / 255.0,
-        alpha,
-    );
-}
-
-fn load_thumb_bgra(index: usize, item: &MediaItem) -> Option<LoadedThumb> {
+fn load_thumb_rgba(
+    generation: u64,
+    index: usize,
+    item: &MediaItem,
+) -> Option<LoadedThumb> {
     let thumb_path = ensure_thumbnail(item).ok()?;
-    let img = image::open(thumb_path).ok()?;
-    let scaled = img.resize(640, 380, FilterType::Triangle);
-    let rgba = scaled.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let raw = rgba.into_raw();
+    let mut img = image::open(thumb_path).ok()?;
+    if img.width() > 960 || img.height() > 560 {
+        img = img.resize(960, 560, FilterType::Triangle);
+    }
 
-    let mut bgra_color = vec![0u8; raw.len()];
-    let mut bgra_bw = vec![0u8; raw.len()];
-
-    for (dst_c, (dst_b, src)) in bgra_color
+    let m = img.resize(72, 44, FilterType::Nearest).to_rgba8();
+    let (mw, mh) = m.dimensions();
+    let raw = m.into_raw();
+    let mut c_bgra = vec![0u8; raw.len()];
+    let mut b_bgra = vec![0u8; raw.len()];
+    for (dc, (db, src)) in c_bgra
         .chunks_exact_mut(4)
-        .zip(bgra_bw.chunks_exact_mut(4).zip(raw.chunks_exact(4)))
+        .zip(b_bgra.chunks_exact_mut(4).zip(raw.chunks_exact(4)))
     {
         let (r, g, b, a) = (src[0], src[1], src[2], src[3]);
-        dst_c[0] = b;
-        dst_c[1] = g;
-        dst_c[2] = r;
-        dst_c[3] = a;
-
-        let gray = ((0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32).round() as u8)
-            .clamp(0, 255);
-        dst_b[0] = gray;
-        dst_b[1] = gray;
-        dst_b[2] = gray;
-        dst_b[3] = a;
+        dc[0] = b;
+        dc[1] = g;
+        dc[2] = r;
+        dc[3] = a;
+        let gray = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        db[0] = gray;
+        db[1] = gray;
+        db[2] = gray;
+        db[3] = a;
     }
 
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+
     Some(LoadedThumb {
+        generation,
         index,
         width: w as i32,
         height: h as i32,
-        bgra_color,
-        bgra_bw,
+        rgba: rgba.into_raw(),
+        mini: Some((mw as i32, mh as i32, c_bgra, b_bgra)),
     })
-}
-
-fn apply_bw_bgra_in_place(data: &mut [u8]) {
-    for px in data.chunks_exact_mut(4) {
-        let b = px[0] as f32;
-        let g = px[1] as f32;
-        let r = px[2] as f32;
-        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).round() as u8;
-        px[0] = lum;
-        px[1] = lum;
-        px[2] = lum;
-    }
 }
 
 fn make_cairo_surface(width: i32, height: i32, data: Vec<u8>) -> Option<cairo::ImageSurface> {
@@ -737,3 +580,60 @@ fn make_cairo_surface(width: i32, height: i32, data: Vec<u8>) -> Option<cairo::I
     cairo::ImageSurface::create_for_data(data, cairo::Format::ARgb32, width, height, stride).ok()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wallpal_core::palette_extract::EightColorPalette;
+
+    fn dummy_items(count: usize) -> Vec<MediaItem> {
+        (0..count)
+            .map(|i| MediaItem {
+                path: PathBuf::from(format!("/tmp/wall_{i}.jpg")),
+                name: format!("wall_{i}.jpg"),
+                kind: if i % 3 == 0 {
+                    MediaKind::Video
+                } else {
+                    MediaKind::Image
+                },
+                mtime_secs: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spring_converges_quickly_to_target() {
+        let theme = ThemeColors::from_palette(EightColorPalette::default());
+        let mut st = CarouselState::new(dummy_items(10), 0, false, false, theme, None);
+        st.select(1);
+        for _ in 0..9 {
+            st.tick_spring(1.0 / 60.0); // 0.15s total
+        }
+        assert!(
+            (st.animated_pos - 1.0).abs() < 0.02,
+            "expected near-settled at 0.15s, got {}",
+            st.animated_pos
+        );
+    }
+
+    #[test]
+    fn pop_closest_in_radius_respects_window_and_distance() {
+        let mut q = vec![0, 1, 2, 10, 25, 26, 200];
+        assert_eq!(pop_closest_in_radius(&mut q, 25, 16), Some(25));
+        assert_eq!(pop_closest_in_radius(&mut q, 25, 16), Some(26));
+        assert_eq!(pop_closest_in_radius(&mut q, 25, 16), Some(10));
+        // 200 is outside radius 16 of center 25
+        let mut far = vec![200];
+        assert_eq!(pop_closest_in_radius(&mut far, 25, 16), None);
+    }
+
+    #[test]
+    fn compute_visible_cards_orders_focused_last() {
+        let theme = ThemeColors::from_palette(EightColorPalette::default());
+        let mut st = CarouselState::new(dummy_items(20), 5, false, false, theme, None);
+        let vis = st.compute_visible_cards(1920.0, 800.0);
+        assert!(!vis.is_empty());
+        let last = vis.last().unwrap();
+        assert_eq!(last.0.index, 5);
+        assert!(last.1);
+    }
+}

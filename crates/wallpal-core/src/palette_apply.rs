@@ -1,5 +1,5 @@
 use crate::config::{
-    Config, config_dir, kitty_dir, obsidian_config_path, palette_css_path,
+    Config, config_dir, kitty_dir, lockscreen_image_path, obsidian_config_path, palette_css_path,
     palette_hyprland_path, palette_json_path, quickshell_dir, wal_cache_dir,
 };
 use crate::palette_extract::{EightColorPalette, Rgb};
@@ -89,6 +89,7 @@ pub fn apply_palette(palette: &EightColorPalette, config: Option<&Config>) -> Re
     fs::write(wal_dir.join("colors.css"), render_wal_css(palette))?;
     fs::write(wal_dir.join("colors-waybar.css"), render_wal_waybar_css(palette))?;
     fs::write(wal_dir.join("colors-hyprland.conf"), render_wal_hyprland(palette))?;
+    fs::write(wal_dir.join("colors-hyprland"), render_wal_hyprland_hex(palette, &term))?;
     fs::write(wal_dir.join("colors-kitty.conf"), render_wal_kitty(palette))?;
     fs::write(wal_dir.join("colors.sh"), render_wal_sh(palette))?;
     fs::write(wal_dir.join("colors.qml"), render_wal_qml(palette))?;
@@ -269,6 +270,31 @@ fn render_wal_hyprland(p: &EightColorPalette) -> String {
     out.push_str(&format!("$accent = {}\n\n", term.accent.to_hypr_rgba(1.0)));
     for (i, rgb) in term.slots.iter().enumerate() {
         out.push_str(&format!("$color{i} = {}\n", rgb.to_hypr_rgba(1.0)));
+    }
+    out
+}
+
+fn render_wal_hyprland_hex(p: &EightColorPalette, term: &TerminalTheme) -> String {
+    let lock_img = lockscreen_image_path();
+    let wp = if lock_img.is_file() {
+        lock_img.to_string_lossy().to_string()
+    } else {
+        p.wallpaper.clone()
+    };
+    let mut out = format!("$wallpaper = {wp}\n");
+    out.push_str(&format!(
+        "$foregroundCol = 0xff{:02x}{:02x}{:02x}\n",
+        term.fg.r, term.fg.g, term.fg.b
+    ));
+    out.push_str(&format!(
+        "$backgroundCol = 0xff{:02x}{:02x}{:02x}\n",
+        term.bg.r, term.bg.g, term.bg.b
+    ));
+    for (i, rgb) in term.slots.iter().enumerate() {
+        out.push_str(&format!(
+            "$color{i} = 0xff{:02x}{:02x}{:02x}\n",
+            rgb.r, rgb.g, rgb.b
+        ));
     }
     out
 }
